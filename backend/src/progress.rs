@@ -22,6 +22,10 @@ struct Snapshot {
     reports: BTreeMap<String, Value>,
     phases: BTreeMap<String, Value>,
     banks: Value,
+    /// Committed bootstrap fields (`config`, `configRevision`, `lastScheduleAt`).
+    /// Only written after a successful control write, never by `save_job`, so
+    /// an uncommitted config can never leak through the read-only bootstrap.
+    bootstrap: Option<Value>,
     next_due: Option<u64>,
     schedule_error: Option<String>,
     trigger: Value,
@@ -71,6 +75,40 @@ impl Progress {
         }
         s.ready = true;
         s.revision += 1;
+    }
+
+    /// Records the committed bootstrap fields after the control record was
+    /// persisted. Deliberately does not bump the progress revision: config
+    /// changes are returned by their own write response, not the poll stream.
+    pub fn set_bootstrap(
+        &self,
+        config: Value,
+        config_revision: u64,
+        last_schedule_at: Option<u64>,
+    ) {
+        let mut s = self.state.write().unwrap();
+        s.bootstrap = Some(json!({
+            "config": config,
+            "configRevision": config_revision,
+            "lastScheduleAt": last_schedule_at,
+        }));
+    }
+
+    /// Composes the bootstrap payload from the committed config snapshot and
+    /// the current read-only job/schedule view. Returns `None` until a control
+    /// write has committed, which is the signal for the caller to load once.
+    pub fn bootstrap(&self) -> Option<Value> {
+        let s = self.state.read().unwrap();
+        if !s.ready {
+            return None;
+        }
+        let mut v = s.bootstrap.clone()?;
+        v["banks"] = s.banks.clone();
+        v["jobs"] = Value::Array(Self::jobs(&s));
+        v["nextDue"] = json!(s.next_due);
+        v["scheduleError"] = json!(s.schedule_error);
+        v["errorTrigger"] = s.trigger.clone();
+        Some(v)
     }
 
     /// Request-log trigger status; only bumps the revision when it changes.

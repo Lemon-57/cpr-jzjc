@@ -232,8 +232,15 @@ class Host:
                 account_id=parse_qs(urlparse(uri).query)['accountId'][0];assert account_id in ['acct-test',*[a['id'] for a in self.additional_accounts]]
                 data={'account':{'id':account_id,'groups':[{'id':i,'name':i} for i in self.memberships]}}
             elif uri.startswith('/api/admin/accounts?'):
-                data={'items':[{'id':'acct-test','name':'test-account','email':'user@example.com','provider':'openai','enabled':self.enabled,'status':'normal','planType':'plus','groups':[{'id':i,'name':i} for i in self.memberships]}],'total':1}
-                data['items'].extend(self.additional_accounts);data['total']=len(data['items'])
+                from urllib.parse import urlparse, parse_qs
+                q=parse_qs(urlparse(uri).query)
+                page=int(q.get('page',['1'])[0]);size=int(q.get('pageSize',['100'])[0])
+                every=[{'id':'acct-test','name':'test-account','email':'user@example.com','provider':'openai','enabled':self.enabled,'status':'normal','planType':'plus','groups':[{'id':i,'name':i} for i in self.memberships]}]
+                every.extend(self.additional_accounts)
+                start=(page-1)*size
+                # The production host returns one native page plus the total count
+                # (top-level `total` and `page.total`); tests accept either.
+                data={'items':every[start:start+size],'total':len(every),'page':{'page':page,'pageSize':size,'total':len(every)}}
             else:raise AssertionError(uri)
             return {'status':200,'version':'HTTP/1.1','headers':[],'body':{'kind':'handle','handle':self.stream(raw({'code':200,'data':data}))},'response':None,'session':False},b''
         if method=='host.http.body_read':
@@ -764,6 +771,94 @@ class Integration(unittest.TestCase):
         accounts=self.host.request('api/accounts')['accounts']
         self.assertEqual(len(accounts),500)
         self.assertEqual(len({a['id'] for a in accounts}),500)
+
+    def test_accounts_page_reads_single_host_page_with_total(self):
+        self.host.additional_accounts=[{'id':f'acct-{i:04d}','name':f'name-{i}','provider':'openai',
+            'enabled':True,'status':'normal','groups':[]} for i in range(260)]
+        original=self.host.callback;requests=[]
+        def callback(method,p,body):
+            if method=='host.http.dispatch' and '/api/admin/accounts?' in p['uri']:requests.append(p['uri'])
+            return original(method,p,body)
+        self.host.callback=callback
+        # A limit=100 window reads exactly one native host page and reports the total.
+        first=self.host.request('api/accounts?offset=0&limit=100')
+        self.assertEqual(len(requests),1)
+        self.assertIn('page=1',requests[0]);self.assertIn('pageSize=100',requests[0])
+        self.assertEqual(len(first['accounts']),100);self.assertEqual(first['total'],261)
+        self.assertEqual(first['nextOffset'],100)
+        # A non-aligned offset still maps to the native pages that cover it.
+        requests.clear()
+        mid=self.host.request('api/accounts?offset=50&limit=100')
+        self.assertEqual(len(requests),2)
+        self.assertEqual(len(mid['accounts']),100);self.assertEqual(mid['nextOffset'],150)
+        self.assertEqual(mid['accounts'][0]['id'],'acct-0049')
+        self.assertEqual(len({a['id'] for a in mid['accounts']}),100)
+
+    def test_accounts_models_and_bootstrap_respond_while_probe_in_flight(self):
+        # Read-only first-screen GETs must not wait on the Manager lock while a
+        # maintenance probe is awaiting its model response.
+        self.config(lowConfidencePercent=0,degradedPercent=100)
+        identity=self.submit();committed=self.host.request('api/bootstrap');original=self.host.callback;seen={}
+        def callback(method,p,body):
+            if method=='host.model.stream_read' and 'accounts' not in seen:
+                started=time.monotonic()
+                seen['accounts']=self.host.request('api/accounts?offset=0&limit=100')
+                seen['accounts_elapsed']=time.monotonic()-started
+                started=time.monotonic()
+                seen['models']=self.host.request('api/models?keyId=key-test')
+                seen['models_elapsed']=time.monotonic()-started
+                started=time.monotonic()
+                seen['bootstrap']=self.host.request('api/bootstrap')
+                seen['bootstrap_elapsed']=time.monotonic()-started
+            return original(method,p,body)
+        self.host.callback=callback;self.host.model_read_delay=1.5;self.host.tick()
+        self.assertEqual([a['id'] for a in seen['accounts']['accounts']],['acct-test'])
+        self.assertIn('gpt-6.1-sol',seen['models']['models'])
+        self.assertEqual(seen['bootstrap']['config'],committed['config'])
+        self.assertEqual(seen['bootstrap']['configRevision'],committed['configRevision'])
+        self.assertEqual(seen['bootstrap']['jobs'][0]['id'],identity)
+        self.assertEqual(seen['bootstrap']['keys'],committed['keys'])
+        self.assertEqual(seen['bootstrap']['groups'],committed['groups'])
+        self.assertLess(seen['accounts_elapsed'],1)
+        self.assertLess(seen['models_elapsed'],1)
+        self.assertLess(seen['bootstrap_elapsed'],1)
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
+
+    def test_fast_slot_frees_before_slow_probe_completes(self):
+        self.host.additional_accounts=[
+            {'id':'acct-two','name':'second','provider':'openai','enabled':True,'status':'normal','groups':[]},
+            {'id':'acct-three','name':'third','provider':'openai','enabled':True,'status':'normal','groups':[]}]
+        # A short configured timeout keeps a full request window available after
+        # the fast slot frees; otherwise the third job correctly defers.
+        self.config(lowConfidencePercent=0,degradedPercent=100,maxConcurrency=2,timeoutSeconds=6)
+        ids=self.host.request('api/submit',{'accountIds':['acct-test','acct-two','acct-three'],'requestId':'sliding'})['submitted']
+        original=self.host.callback;started=time.monotonic();starts={}
+        def callback(method,p,body):
+            if method=='host.model.execute_stream':
+                starts.setdefault(p['account_id'],time.monotonic()-started)
+                # Second account fails immediately, freeing its slot while the
+                # first account's five-second response is still in flight.
+                if p['account_id']=='acct-two':raise SimulatedFault('fast failure')
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.model_read_delay=5
+        self.host.tick(budget_ms=20000)
+        self.host.model_read_delay=0
+        # A sliding scheduler starts the third account as soon as acct-two's
+        # failed slot frees, well before acct-test's slow response completes.
+        # A fixed wave would wait for the slow account first.
+        self.assertEqual(set(starts),{'acct-test','acct-two','acct-three'})
+        self.assertLess(starts['acct-three'],4.5)
+
+    def test_challenges_of_one_round_complete_in_one_callback(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100,challengesPerRound=3)
+        identity=self.submit()
+        self.host.tick()
+        report=self.host.request('api/report?id='+identity)
+        # All three challenges of the round run in the same callback once each
+        # accepted sample keeps the job schedulable.
+        self.assertEqual(len(self.host.executions),3)
+        self.assertEqual(len(report['rounds']),1)
 
     def test_binding_idempotency_and_completed_scoring(self):
         self.config(degradedModels=['gpt-5.6-luna'],lowConfidencePercent=0,degradedPercent=100)

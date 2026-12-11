@@ -120,6 +120,13 @@ impl Manager {
     pub async fn save(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         self.version =
             Some(host::state_put(host, "control", "main", &self.control, self.version).await?);
+        // Only a committed control write refreshes the bootstrap snapshot; the
+        // per-job `save_job` publish path never carries config.
+        self.progress.set_bootstrap(
+            serde_json::to_value(&self.control.config).unwrap(),
+            self.control.config_revision,
+            self.control.last_schedule_at,
+        );
         self.publish(None);
         Ok(())
     }
@@ -1083,123 +1090,183 @@ impl Manager {
             self.control.pending_schedule = None;
             self.save(host).await?;
         }
-        let mut visited = BTreeSet::new();
+        // 滑动并发：任一步完成后立即落盘原始回执、校验并评分，再补空位，
+        // 不等待同批最慢的探针。每个任务每轮回调最多推进一轮，失败一次后
+        // 不在本回调内热重试；同一轮成功后的挑战允许继续，直到该轮就绪。
+        // Reserve for the largest number of probes this callback can actually
+        // hold in flight: ready jobs that will spawn, capped by concurrency.
+        // Restore-only jobs take no slot and must not inflate the reserve.
+        let spawnable = self
+            .ready_queue(&BTreeSet::new())
+            .iter()
+            .filter(|i| {
+                !(self.jobs[**i].0.pending_outcome.is_some() || self.jobs[**i].0.round_ready())
+            })
+            .count()
+            .min(self.concurrency())
+            .max(1);
+        let reserve = self.effective_reserve(Self::finish_reserve(spawnable));
+        let mut finished: BTreeSet<usize> = BTreeSet::new();
+        let mut probes: JoinSet<(String, Result<ExecutionResult, Box<ExecutionError>>)> =
+            JoinSet::new();
+        let mut waited_for_next = false;
+        let mut did_work = false;
         loop {
-            // Finish confirmed actions before dispatching another account. A
-            // completed action is persisted before the next one starts.
-            if let Some(i) = self
-                .jobs
-                .iter()
-                .position(|(j, _)| j.disable_state == "pending")
-            {
+            // 账户动作只在探针排空后执行，守住“先保存已完成探针结果”的顺序；
+            // 已确认的动作仍在派发新账户之前完成。
+            if probes.is_empty() {
                 if self.remaining() < std::time::Duration::from_secs(6) {
                     break;
                 }
-                self.disable_before(
-                    host,
-                    i,
-                    self.deadline
-                        .map(|d| d - std::time::Duration::from_millis(500)),
-                )
-                .await?;
-                continue;
+                if let Some(i) = self
+                    .jobs
+                    .iter()
+                    .position(|(j, _)| j.disable_state == "pending")
+                {
+                    did_work = true;
+                    self.disable_before(
+                        host,
+                        i,
+                        self.deadline
+                            .map(|d| d - std::time::Duration::from_millis(500)),
+                    )
+                    .await?;
+                    continue;
+                }
+                if let Some(i) = self
+                    .jobs
+                    .iter()
+                    .position(|(j, _)| j.group_state == "pending")
+                {
+                    did_work = true;
+                    self.move_group_before(
+                        host,
+                        i,
+                        self.deadline
+                            .map(|d| d - std::time::Duration::from_millis(500)),
+                    )
+                    .await?;
+                    continue;
+                }
             }
-            if let Some(i) = self
-                .jobs
-                .iter()
-                .position(|(j, _)| j.group_state == "pending")
+            // 先恢复已落盘的回答/样本，它们不消耗网络，不能为重新采样丢弃。
+            if probes.len() < self.concurrency() {
+                let restore = self.ready_queue(&finished).into_iter().find(|i| {
+                    self.jobs[*i].0.pending_outcome.is_some() || self.jobs[*i].0.round_ready()
+                });
+                if let Some(i) = restore {
+                    did_work = true;
+                    self.last_job_source = Some(self.jobs[i].0.source.clone());
+                    if self.jobs[i].0.pending_outcome.is_some() {
+                        let step = match self.validate_probe(host, i).await {
+                            Ok(step) => step,
+                            Err(e) => {
+                                if !self.loaded {
+                                    return Err(e);
+                                }
+                                self.jobs[i]
+                                    .0
+                                    .finish("failed", "inconclusive", e.message, now());
+                                self.save_job(host, i).await?;
+                                finished.insert(i);
+                                continue;
+                            }
+                        };
+                        match step {
+                            // 同一轮还差挑战：交给补位逻辑作为新探针继续。
+                            ProbeStep::Continue => continue,
+                            // 已终态或预算内推迟校验：本回调不再处理。
+                            ProbeStep::Stop => {
+                                finished.insert(i);
+                                continue;
+                            }
+                            ProbeStep::Ready => {}
+                        }
+                    }
+                    if let Err(e) = self.score_ready(host, i).await {
+                        if !self.loaded {
+                            return Err(e);
+                        }
+                        self.jobs[i]
+                            .0
+                            .finish("failed", "inconclusive", e.message, now());
+                        self.save_job(host, i).await?;
+                    }
+                    finished.insert(i);
+                    continue;
+                }
+            }
+            // 补满并发空位；每个新探针只发起一次网络请求。
+            while probes.len() < self.concurrency()
+                && self.remaining() >= std::time::Duration::from_secs(6)
             {
-                if self.remaining() < std::time::Duration::from_secs(6) {
+                let Some(i) = self.ready_queue(&finished).first().copied() else {
                     break;
-                }
-                self.move_group_before(
-                    host,
-                    i,
-                    self.deadline
-                        .map(|d| d - std::time::Duration::from_millis(500)),
-                )
-                .await?;
-                continue;
-            }
-            if self.remaining() < std::time::Duration::from_secs(6) {
-                break;
-            }
-            let ready = self.ready_queue(&visited);
-            let Some(head) = ready.first().copied() else {
-                break;
-            };
-            // 先恢复已落盘的回答/样本，不能为了重新采样丢弃可重放的结果。
-            if self.jobs[head].0.pending_outcome.is_some() || self.jobs[head].0.round_ready() {
-                visited.insert(head);
-                self.last_job_source = Some(self.jobs[head].0.source.clone());
-                let result = async {
-                    if self.jobs[head].0.pending_outcome.is_some() {
-                        self.validate_probe(host, head).await?;
-                    }
-                    self.score_ready(host, head).await
-                }
-                .await;
-                if let Err(e) = result {
-                    if !self.loaded {
-                        return Err(e);
-                    }
-                    self.jobs[head]
-                        .0
-                        .finish("failed", "inconclusive", e.message, now());
-                    self.save_job(host, head).await?;
-                }
-                continue;
-            }
-            // Probes of different accounts are independent: each request pins
-            // its own account route, so one maintenance callback can advance
-            // the first round of up to N accounts simultaneously.
-            let wave: Vec<usize> = ready.into_iter().take(self.concurrency()).collect();
-            let reserve = self.effective_reserve(Self::finish_reserve(wave.len()));
-            let mut probes = JoinSet::new();
-            let mut spawned = false;
-            for i in &wave {
-                visited.insert(*i);
-                self.last_job_source = Some(self.jobs[*i].0.source.clone());
-                match self.begin_probe(host, *i, reserve).await {
+                };
+                did_work = true;
+                self.last_job_source = Some(self.jobs[i].0.source.clone());
+                match self.begin_probe(host, i, reserve).await {
                     Ok(Some(task)) => {
-                        spawned = true;
                         probes.spawn(task.run());
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        finished.insert(i);
+                    }
                     Err(e) => {
                         if !self.loaded {
                             return Err(e);
                         }
-                        self.jobs[*i]
+                        self.jobs[i]
                             .0
                             .finish("failed", "inconclusive", e.message, now());
-                        self.save_job(host, *i).await?;
+                        self.save_job(host, i).await?;
+                        finished.insert(i);
                     }
                 }
             }
-            if !spawned {
+            if probes.is_empty() {
+                // 仅在确有可成熟任务且留足整轮执行与落盘窗口时小范围等待
+                // nextAt，否则立即归还回调，避免空转。
+                if !waited_for_next && let Some(gap) = self.next_ready_wait(&finished, reserve) {
+                    waited_for_next = true;
+                    tokio::time::sleep_until(tokio::time::Instant::now() + gap).await;
+                    continue;
+                }
                 break;
             }
-            let mut received = vec![];
-            while let Some(completed) = probes.join_next().await {
-                let (id, outcome) = completed.map_err(|_| fault("探针任务异常退出"))?;
-                // Job records are stable during a callback; indices cannot be
-                // invalidated by deletions or additions here.
-                let index = self
-                    .jobs
-                    .iter()
-                    .position(|(j, _)| j.id == id)
-                    .ok_or_else(|| fault("探针任务返回了未知任务"))?;
-                // 整批先写入原始结果，再逐个校验。
-                self.record_probe(host, index, outcome).await?;
-                received.push(index);
-            }
-            let mut sampled = vec![];
-            for index in received {
-                match self.validate_probe(host, index).await {
-                    Ok(true) => sampled.push(index),
-                    Ok(false) => {}
-                    Err(e) => {
+            // 等最早完成的探针；一收到就保存、校验、评分并补位。
+            let Some(completed) = probes.join_next().await else {
+                break;
+            };
+            let (id, outcome) = completed.map_err(|_| fault("探针任务异常退出"))?;
+            let index = self
+                .jobs
+                .iter()
+                .position(|(j, _)| j.id == id)
+                .ok_or_else(|| fault("探针任务返回了未知任务"))?;
+            // 先保存原始回执，再做可能较长的停用/移组等后续处理。
+            self.record_probe(host, index, outcome).await?;
+            let step = match self.validate_probe(host, index).await {
+                Ok(step) => step,
+                Err(e) => {
+                    if !self.loaded {
+                        return Err(e);
+                    }
+                    self.jobs[index]
+                        .0
+                        .finish("failed", "inconclusive", e.message, now());
+                    self.save_job(host, index).await?;
+                    finished.insert(index);
+                    continue;
+                }
+            };
+            match step {
+                // 同一轮还差挑战时保持可调度，立即补位继续本轮。
+                ProbeStep::Continue => {}
+                ProbeStep::Ready => {
+                    // 样本已落盘；评分若超出预算会记 waiting_score，下轮回调
+                    // 直接重试评分，不重发模型请求。
+                    if let Err(e) = self.score_ready(host, index).await {
                         if !self.loaded {
                             return Err(e);
                         }
@@ -1208,20 +1275,10 @@ impl Manager {
                             .finish("failed", "inconclusive", e.message, now());
                         self.save_job(host, index).await?;
                     }
+                    finished.insert(index);
                 }
-            }
-            for index in sampled {
-                // The sample is already persisted at this point. If scoring
-                // cannot finish before the deadline it records waiting_score
-                // and the next callback retries without another model request.
-                if let Err(e) = self.score_ready(host, index).await {
-                    if !self.loaded {
-                        return Err(e);
-                    }
-                    self.jobs[index]
-                        .0
-                        .finish("failed", "inconclusive", e.message, now());
-                    self.save_job(host, index).await?;
+                ProbeStep::Stop => {
+                    finished.insert(index);
                 }
             }
         }
@@ -1231,7 +1288,7 @@ impl Manager {
             .jobs
             .iter()
             .any(|(j, _)| j.actions_pending() || (j.active() && j.next_at <= now()));
-        if visited.is_empty() && !busy && self.remaining() >= std::time::Duration::from_secs(6) {
+        if !did_work && !busy && self.remaining() >= std::time::Duration::from_secs(6) {
             if self.remaining() >= std::time::Duration::from_secs(25)
                 && self.control.config.auto_check_updates
                 && self.control.update.last_attempt_at.is_none_or(|at| {
@@ -1443,7 +1500,50 @@ impl Manager {
                 .saturating_sub(std::time::Duration::from_secs(1)),
         )
     }
-    fn ready_queue(&self, visited: &BTreeSet<usize>) -> Vec<usize> {
+    /// When nothing is ready to start but a task matures within a short window,
+    /// sleep only if the callback can still fit a full request plus the finish
+    /// reserve afterwards. Otherwise return immediately and let the next
+    /// callback pick it up.
+    fn next_ready_wait(
+        &self,
+        finished: &BTreeSet<usize>,
+        reserve: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        const MAX_WAIT: u64 = 1000;
+        let now_ms = now();
+        let mut nearest: Option<(u64, usize)> = None;
+        for (i, (j, _)) in self.jobs.iter().enumerate() {
+            if finished.contains(&i)
+                || !j.active()
+                || (j.pending_probe && j.pending_outcome.is_none())
+                || j.next_at <= now_ms
+            {
+                continue;
+            }
+            match nearest {
+                Some((at, _)) if at <= j.next_at => {}
+                _ => nearest = Some((j.next_at, i)),
+            }
+        }
+        let (next_at, index) = nearest?;
+        let gap_ms = next_at - now_ms;
+        if gap_ms == 0 || gap_ms > MAX_WAIT {
+            return None;
+        }
+        let cfg = &self.jobs[index].0.config;
+        let window = if cfg.timeout_seconds == 0 {
+            self.request_window
+        } else {
+            self.request_window
+                .min(std::time::Duration::from_secs(cfg.timeout_seconds))
+        };
+        let required = std::time::Duration::from_millis(gap_ms)
+            + window
+            + reserve
+            + std::time::Duration::from_secs(1);
+        (self.remaining() >= required).then(|| std::time::Duration::from_millis(gap_ms))
+    }
+    fn ready_queue(&self, finished: &BTreeSet<usize>) -> Vec<usize> {
         // Alternate ready sources; each job gets at most one round or failed
         // attempt in this callback, even with a zero retry delay. Unstable
         // checks are folded into a numeric key so ties keep submission order.
@@ -1452,7 +1552,7 @@ impl Manager {
             .iter()
             .enumerate()
             .filter(|(i, (j, _))| {
-                !visited.contains(i)
+                !finished.contains(i)
                     && j.active()
                     && (!j.pending_probe || j.pending_outcome.is_some())
                     && j.next_at <= now()
@@ -1699,9 +1799,13 @@ impl Manager {
         self.save_probe_job(host, i).await
     }
     /// 只消费已持久化回执；尝试记录、样本与回执消费通过同一次 CAS 保存。
-    async fn validate_probe(&mut self, host: &HostClient, i: usize) -> Result<bool, PluginFault> {
+    async fn validate_probe(
+        &mut self,
+        host: &HostClient,
+        i: usize,
+    ) -> Result<ProbeStep, PluginFault> {
         let Some(outcome) = self.jobs[i].0.pending_outcome.clone() else {
-            return Ok(false);
+            return Ok(ProbeStep::Stop);
         };
         if self.progress.is_cancelled(&self.jobs[i].0.id) {
             self.jobs[i].0.attempts.push(Attempt {
@@ -1714,7 +1818,7 @@ impl Manager {
             self.jobs[i]
                 .0
                 .finish("cancelled", "inconclusive", "管理员取消检测", now());
-            return self.save_probe_job(host, i).await.map(|()| false);
+            return self.save_probe_job(host, i).await.map(|()| ProbeStep::Stop);
         }
         let j = &self.jobs[i].0;
         if outcome.attempt != j.round_attempts
@@ -1726,7 +1830,7 @@ impl Manager {
         }
         if outcome.text.is_some() && self.remaining() < std::time::Duration::from_millis(350) {
             self.progress.phase(&j.id, "waiting_validation", json!({}));
-            return Ok(false);
+            return Ok(ProbeStep::Stop);
         }
         self.progress
             .phase(&self.jobs[i].0.id, "validating", json!({}));
@@ -1756,7 +1860,6 @@ impl Manager {
             error: error.clone(),
             diagnostics: Some(outcome.diagnostics),
         });
-        let sampled;
         if let Some(numbers) = numbers {
             j.samples.push(Sample {
                 numbers,
@@ -1773,7 +1876,9 @@ impl Manager {
                 );
                 j.next_at = now();
                 self.save_probe_job(host, i).await?;
-                return Ok(false);
+                // Continue the same round within this callback: another start
+                // may follow once a concurrency slot frees up.
+                return Ok(ProbeStep::Continue);
             }
             j.message = if j
                 .attempts
@@ -1786,7 +1891,6 @@ impl Manager {
                 "已获得本轮有效样本，等待评分"
             }
             .into();
-            sampled = true;
         } else if permanent || j.round_attempts > j.config.failure_retries {
             j.finish(
                 "failed",
@@ -1805,7 +1909,9 @@ impl Manager {
             {
                 j.message.push_str("；保留账户调度，等待下次自动检测");
             }
-            sampled = false;
+            self.save_probe_job(host, i).await?;
+            // 失败一次即结束本回调的推进，避免 0 重试间隔热重试。
+            return Ok(ProbeStep::Stop);
         } else {
             j.message = format!(
                 "{}；等待重试（{}/{}）",
@@ -1816,11 +1922,20 @@ impl Manager {
             j.next_at = now() + u64::from(j.config.retry_delay_seconds) * 1000;
             self.progress
                 .phase(&j.id, "waiting_retry", json!({"nextAt":j.next_at}));
-            sampled = false;
+            self.save_probe_job(host, i).await?;
+            return Ok(ProbeStep::Stop);
         }
         self.save_probe_job(host, i).await?;
-        Ok(sampled)
+        Ok(ProbeStep::Ready)
     }
+}
+
+/// Outcome of consuming one persisted probe receipt: keep sampling the same
+/// round, hand a completed round to scoring, or stop for this callback.
+enum ProbeStep {
+    Continue,
+    Ready,
+    Stop,
 }
 
 /// One in-flight model probe. The task owns only network work: it never

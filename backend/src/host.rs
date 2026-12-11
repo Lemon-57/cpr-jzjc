@@ -151,6 +151,47 @@ pub async fn admin(
     }
     Ok(v["data"].clone())
 }
+/// Native `/api/admin/accounts` page size. The host returns `items` for exactly
+/// this window plus a `total` count (top-level, or under `page.total`).
+const ACCOUNT_HOST_PAGE: usize = 100;
+
+fn project_account(a: &Value) -> Result<Account, PluginFault> {
+    let id = a["id"]
+        .as_str()
+        .ok_or_else(|| fault("账户ID无效"))?
+        .to_string();
+    Ok(Account {
+        id,
+        name: a["name"].as_str().unwrap_or_default().into(),
+        email: a["email"].as_str().map(str::to_string),
+        provider: a["provider"].as_str().unwrap_or_default().into(),
+        enabled: a["enabled"].as_bool().unwrap_or(false),
+        status: a["status"].as_str().unwrap_or("unknown").into(),
+        plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
+        groups: a["groups"]
+            .as_array()
+            .map(|g| {
+                g.iter()
+                    .filter_map(|g| {
+                        Some(Group {
+                            id: g["id"].as_str()?.into(),
+                            name: g["name"].as_str()?.into(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        supported: a["provider"] == "openai",
+    })
+}
+
+fn page_total(data: &Value) -> Option<usize> {
+    data["total"]
+        .as_u64()
+        .or_else(|| data["page"]["total"].as_u64())
+        .map(|t| t as usize)
+}
+
 pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
     let mut result = vec![];
     let mut seen = BTreeSet::new();
@@ -158,7 +199,7 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
         let data = admin(
             host,
             "GET",
-            &format!("/api/admin/accounts?page={page}&pageSize=100"),
+            &format!("/api/admin/accounts?page={page}&pageSize={ACCOUNT_HOST_PAGE}"),
             None,
         )
         .await?;
@@ -166,46 +207,75 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
             .as_array()
             .ok_or_else(|| fault("账户列表缺少items"))?;
         for a in items {
-            let id = a["id"]
-                .as_str()
-                .ok_or_else(|| fault("账户ID无效"))?
-                .to_string();
-            if !seen.insert(id.clone()) {
+            let account = project_account(a)?;
+            if !seen.insert(account.id.clone()) {
                 return Err(fault("宿主账户分页重复"));
             }
-            result.push(Account {
-                id,
-                name: a["name"].as_str().unwrap_or_default().into(),
-                email: a["email"].as_str().map(str::to_string),
-                provider: a["provider"].as_str().unwrap_or_default().into(),
-                enabled: a["enabled"].as_bool().unwrap_or(false),
-                status: a["status"].as_str().unwrap_or("unknown").into(),
-                plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
-                groups: a["groups"]
-                    .as_array()
-                    .map(|g| {
-                        g.iter()
-                            .filter_map(|g| {
-                                Some(Group {
-                                    id: g["id"].as_str()?.into(),
-                                    name: g["name"].as_str()?.into(),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                supported: a["provider"] == "openai",
-            });
+            result.push(account);
         }
-        if items.len() < 100
-            || data["total"]
-                .as_u64()
-                .is_some_and(|total| result.len() as u64 >= total)
+        if items.len() < ACCOUNT_HOST_PAGE
+            || page_total(&data).is_some_and(|total| result.len() >= total)
         {
             return Ok(result);
         }
     }
     Err(fault("账户数量超过100000"))
+}
+
+/// One projected account window. `total` is the host's authoritative account
+/// count so callers can compute `nextOffset` without reading every page.
+pub struct AccountPage {
+    pub accounts: Vec<Account>,
+    pub total: usize,
+}
+
+/// Reads only the native host pages that cover `[offset, offset+limit)` and
+/// projects them into `Account`. Non-aligned offsets are sliced within the first
+/// host page so the caller still sees a contiguous window.
+pub async fn account_page(
+    host: &HostClient,
+    offset: usize,
+    limit: usize,
+) -> Result<AccountPage, PluginFault> {
+    let limit = limit.max(1);
+    let first = offset / ACCOUNT_HOST_PAGE;
+    let last = offset.saturating_add(limit - 1) / ACCOUNT_HOST_PAGE;
+    let mut accounts = vec![];
+    let mut seen = BTreeSet::new();
+    let mut total = 0usize;
+    for page in first..=last {
+        let data = admin(
+            host,
+            "GET",
+            &format!(
+                "/api/admin/accounts?page={}&pageSize={ACCOUNT_HOST_PAGE}",
+                page + 1
+            ),
+            None,
+        )
+        .await?;
+        let items = data["items"]
+            .as_array()
+            .ok_or_else(|| fault("账户列表缺少items"))?;
+        total =
+            page_total(&data).unwrap_or_else(|| total.max(page * ACCOUNT_HOST_PAGE + items.len()));
+        let base = page * ACCOUNT_HOST_PAGE;
+        for (index, a) in items.iter().enumerate() {
+            let absolute = base + index;
+            if absolute < offset || absolute >= offset + limit {
+                continue;
+            }
+            let account = project_account(a)?;
+            if !seen.insert(account.id.clone()) {
+                return Err(fault("宿主账户分页重复"));
+            }
+            accounts.push(account);
+        }
+        if total > 0 && (page + 1) * ACCOUNT_HOST_PAGE >= total {
+            break;
+        }
+    }
+    Ok(AccountPage { accounts, total })
 }
 
 /// One failed upstream attempt or request read from the CPR error log.

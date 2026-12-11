@@ -9,7 +9,10 @@ mod progress;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
     call::management::*,
-    client::{Empty, PluginBuilder, PluginSession, SessionConfig, TypedCall, TypedReply, methods},
+    client::{
+        Empty, HostClient, PluginBuilder, PluginSession, SessionConfig, TypedCall, TypedReply,
+        methods,
+    },
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -94,6 +97,79 @@ fn registration() -> ManagementRegistration {
         callbacks: vec![],
     }
 }
+fn query_value(query: &str, key: &str) -> String {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
+}
+
+/// Account list reads only the native host pages that cover the requested
+/// window, so it never waits on the Manager lock or reads the whole directory.
+async fn accounts_response(host: &HostClient, query: &str) -> Result<Value, PluginFault> {
+    let offset = query_value(query, "offset").parse::<usize>().unwrap_or(0);
+    // Keep the historical 500-row default; the UI requests 100-row pages.
+    let limit = query_value(query, "limit")
+        .parse::<usize>()
+        .unwrap_or(500)
+        .clamp(1, 500);
+    let page = host::account_page(host, offset, limit).await?;
+    if page.accounts.is_empty() && offset > page.total {
+        return Err(host::fault("账户分页位置无效，请刷新"));
+    }
+    let end = offset + page.accounts.len();
+    Ok(json!({
+        "accounts": page.accounts,
+        "nextOffset": if end < page.total { Some(end) } else { None },
+        "total": page.total,
+    }))
+}
+
+async fn models_response(host: &HostClient, query: &str) -> Result<Value, PluginFault> {
+    let models: gateway_plugin_sdk::call::host::ModelListResult = host::meta(
+        host,
+        "host.models.list",
+        json!({
+            "client_key_id": query_value(query, "keyId"),
+            "protocol": "openai",
+            "client_version": concat!("modeltrace-health/", env!("CARGO_PKG_VERSION")),
+        }),
+    )
+    .await?;
+    Ok(json!({"models":models.models}))
+}
+
+/// Bootstrap is served from the committed Progress snapshot so it never takes
+/// the Manager lock after a warm start. Only a cold start loads once; keys and
+/// groups are then fetched in parallel, still outside the lock.
+async fn bootstrap_response(
+    manager: &Arc<Mutex<manager::Manager>>,
+    progress: &Arc<progress::Progress>,
+    reload_signal: &Arc<AtomicBool>,
+    host: &HostClient,
+) -> Result<Value, PluginFault> {
+    if progress.bootstrap().is_none() {
+        let mut m = manager.lock().await;
+        let mut guard = ReloadOnCancel {
+            flag: reload_signal.clone(),
+            armed: true,
+        };
+        let result = m.load(host).await;
+        guard.armed = false;
+        if result.is_err() {
+            m.loaded = false;
+        }
+        result?;
+    }
+    let mut value = progress
+        .bootstrap()
+        .ok_or_else(|| host::fault("插件尚未完成初始化"))?;
+    let (keys, groups) = tokio::try_join!(host::keys(host), host::groups(host))?;
+    value["keys"] = serde_json::to_value(keys).map_err(|_| host::fault("Key列表编码失败"))?;
+    value["groups"] = serde_json::to_value(groups).map_err(|_| host::fault("分组列表编码失败"))?;
+    Ok(value)
+}
+
 async fn handle(
     m: &mut manager::Manager,
     call: TypedCall<ManagementRequest>,
@@ -302,6 +378,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let result = if let Some(value) = cached {
                     Ok(value)
+                } else if call.request.method == "GET" && call.request.path == "api/accounts" {
+                    accounts_response(&call.host, &call.request.query).await
+                } else if call.request.method == "GET" && call.request.path == "api/models" {
+                    models_response(&call.host, &call.request.query).await
+                } else if call.request.method == "GET" && call.request.path == "api/bootstrap" {
+                    bootstrap_response(&manager, &progress, &reload_signal, &call.host).await
                 } else if call.request.method == "POST" && call.request.path == "api/cancel" {
                     match serde_json::from_slice::<Value>(&call.payload) {
                         Ok(body) => match cancel_source(&body).and_then(|source| {

@@ -9,7 +9,8 @@ import { ZTable, type TableColumn } from '@codex-proxy/ui/table'
 import { ZPagination } from '@codex-proxy/ui/pagination'
 import { ZDialog } from '@codex-proxy/ui/dialog'
 import Settings from './components/Settings.vue'
-import { api, active, date, percent, status, statusLabels, verdict } from './api'
+import { ACCOUNT_PAGE_SIZE, api, active, date, percent, status, statusLabels, verdict } from './api'
+import type { AccountsPage, Bootstrap } from './api'
 import { createRequestId } from './request-id'
 import type { Account, Banks, Config, ErrorTrigger, Group, Job, Report } from './types'
 
@@ -24,6 +25,8 @@ const keys = ref<{ id:string; name:string }[]>([]), revision = ref(0), settingsK
 const errorTrigger = ref<ErrorTrigger>()
 const search = ref(''), plan = ref(''), state = ref(''), group = ref(''), resultFilter = ref(''), page = ref(1), pageSize = ref(100), selected = ref<string[]>([])
 const queueOnly = ref(false)
+const accountsTotal = ref(0), accountsComplete = ref(false), accountsLoading = ref(false)
+let accountSeq = 0
 const resultOptions = [{value:'',label:'全部检测结果'},{value:'degraded',label:'降智'},{value:'no_match',label:'未降智'},{value:'other',label:'其他'}]
 const resultCategory = (job?: Job) => job?.status === 'completed' && ['degraded','no_match'].includes(job.verdict) ? job.verdict : 'other'
 const historySearch = ref(''), historyVerdict = ref(''), historyPage = ref(1), historySize = ref(20), historySelected = ref<string[]>([])
@@ -132,7 +135,7 @@ const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection'
 const historyColumns: TableColumn<Job>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'account',label:'账户',kind:'identity',minWidth:230},{key:'result',label:'结论',kind:'custom',minWidth:240},{key:'model',label:'最高候选',kind:'custom',minWidth:200},{key:'createdAt',label:'检测时间',kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:132}]
 
 function selectOne(id:string,checked:boolean) { selected.value=checked ? Array.from(new Set([...selected.value,id])) : selected.value.filter(x => x !== id) }
-function selectPage(checked:boolean) { const ids=pageCandidates.value.map(a => a.id); selected.value=checked ? Array.from(new Set([...selected.value,...ids])) : selected.value.filter(id => !ids.includes(id)) }
+function selectPage(checked:boolean) { if(!accountsComplete.value) return; const ids=pageCandidates.value.map(a => a.id); selected.value=checked ? Array.from(new Set([...selected.value,...ids])) : selected.value.filter(id => !ids.includes(id)) }
 function selectHistoryOne(id:string,checked:boolean) { historySelected.value=checked ? Array.from(new Set([...historySelected.value,id])) : historySelected.value.filter(x => x !== id) }
 function selectHistoryAll(checked:boolean) { const ids=historyCandidates.value.map(j => j.id); historySelected.value=checked ? Array.from(new Set([...historySelected.value,...ids])) : historySelected.value.filter(id => !ids.includes(id)) }
 async function refreshJobs() { const r=await api.jobs(); jobs.value=r.jobs; banks.value=r.banks; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value; progressRevision=undefined }
@@ -230,11 +233,127 @@ async function poll() {
 }
 function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(timer)} else {clock.value=Date.now(); schedulePoll(0)} }
 
-async function loadAccounts() { accounts.value=(await api.accounts()).accounts }
+/** Thrown when a newer account load has started; the stale response is dropped. */
+class StaleAccountLoad extends Error {}
+function applyBootstrap(b: Bootstrap) {
+  config.value=b.config
+  if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups
+  jobs.value=b.jobs; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger
+  settingsKey.value++
+}
+async function fetchAccountRange(start: number, seq: number, sink: (page: AccountsPage) => void) {
+  let offset: number | null = start, last = start
+  for (let guard = 0; guard < 100000; guard++) {
+    if (seq !== accountSeq) throw new StaleAccountLoad()
+    const page = await api.accountsPage(offset, ACCOUNT_PAGE_SIZE)
+    if (seq !== accountSeq) throw new StaleAccountLoad()
+    sink(page)
+    if (page.nextOffset === null) return
+    if (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= last) throw new Error('账户分页未前进，请点刷新重试')
+    last = page.nextOffset; offset = page.nextOffset
+  }
+  throw new Error('账户数量异常，请点刷新重试')
+}
+/** First paint: show page 0 immediately, then append the remaining pages in the
+    background. A newer load supersedes this one through the load sequence. The
+    first-page total stays authoritative: a changed per-page total, a duplicate
+    id or a final count mismatch keeps `accountsComplete` false and surfaces the
+    existing retry entry instead of silently completing a partial list. */
+async function continueInitialAccounts(seq: number, start: number, seen: Set<string>, expectedTotal: number) {
+  accountsLoading.value = true
+  let unstable = false
+  try {
+    await fetchAccountRange(start, seq, page => {
+      if (typeof page.total === 'number') {
+        accountsTotal.value = page.total
+        if (page.total !== expectedTotal) unstable = true
+      }
+      for (const a of page.accounts) {
+        if (seen.has(a.id)) { unstable = true; continue }
+        seen.add(a.id); accounts.value.push(a)
+      }
+    })
+    if (seq !== accountSeq) return
+    if (unstable || accounts.value.length !== expectedTotal) {
+      accountsComplete.value = false
+      error.value = '账户列表在加载期间发生变化，请点“重试加载”重新读取'
+      return
+    }
+    accountsComplete.value = true
+  } catch(e) {
+    if (e instanceof StaleAccountLoad || seq !== accountSeq) return
+    accountsComplete.value = false
+    error.value = (e as Error).message
+  } finally {
+    if (seq === accountSeq) accountsLoading.value = false
+  }
+}
+/** Full refresh: buffer every page and swap only when complete so the visible
+    list never mixes partial data with the previous full load. Retries a few
+    times on changed totals, duplicate IDs or missing pages. */
+async function loadAccounts() {
+  const seq = ++accountSeq
+  accountsLoading.value = true; error.value = ''
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const collected: Account[] = [], seen = new Set<string>()
+    let firstTotal: number | undefined, total = 0, unstable = false
+    try {
+      await fetchAccountRange(0, seq, page => {
+        if (typeof page.total === 'number') {
+          if (firstTotal === undefined) firstTotal = page.total
+          else if (page.total !== firstTotal) unstable = true
+          total = page.total
+        }
+        for (const a of page.accounts) {
+          if (seen.has(a.id)) { unstable = true; continue }
+          seen.add(a.id); collected.push(a)
+        }
+      })
+      if (seq !== accountSeq) return
+      if (unstable) throw new Error('账户在读取过程中发生变化，正在重试')
+      if (firstTotal !== undefined && collected.length !== firstTotal) throw new Error('账户分页数量与总数不一致，正在重试')
+      accounts.value = collected
+      accountsTotal.value = total || collected.length
+      accountsComplete.value = true
+      accountsLoading.value = false
+      return
+    } catch(e) {
+      if (e instanceof StaleAccountLoad || seq !== accountSeq) return
+      if (attempt === 2) {
+        accountsLoading.value = false
+        error.value = `${(e as Error).message}（账户列表未更新，请稍后重试）`
+        return
+      }
+    }
+  }
+}
 async function action(fn: () => Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; schedulePoll(0) } }
-async function load() { loading.value=true; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++ } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
-function openSubmit(ids:string[]) { confirmIds.value=ids; confirmOpen.value=true }
-async function submit() { await action(async () => { const signature=[...confirmIds.value].sort().join(','); let id=requestIds.get(signature); if(!id) { id=createRequestId();requestIds.set(signature,id) } await api.submit(confirmIds.value,id); requestIds.delete(signature); confirmOpen.value=false; selected.value=selected.value.filter(id => !confirmIds.value.includes(id)); await refreshJobs(); notice.value='检测已加入后台队列，离开页面后仍会继续。' }) }
+async function load() {
+  const seq = ++accountSeq
+  loading.value = true; error.value = ''; accountsComplete.value = false
+  try {
+    // Bootstrap and the first account page load independently; the table's
+    // overlay clears as soon as both the config and the first 100 rows arrive.
+    const [b, first] = await Promise.all([api.bootstrap(), api.accountsPage(0, ACCOUNT_PAGE_SIZE)])
+    if (seq !== accountSeq) return
+    applyBootstrap(b)
+    accounts.value = first.accounts
+    accountsTotal.value = first.total
+    accountsComplete.value = first.nextOffset === null
+    loading.value = false
+    if (first.nextOffset !== null) {
+      accountsLoading.value = true
+      void continueInitialAccounts(seq, first.nextOffset, new Set(first.accounts.map(a => a.id)), first.total)
+    }
+  } catch(e) {
+    if (seq !== accountSeq) return
+    error.value = (e as Error).message; loading.value = false
+  }
+}
+function submissionBlocked() { if(accountsComplete.value) return false; error.value='账户列表尚未加载完成，请稍候再提交检测'; return true }
+function openSubmit(ids:string[]) { if(submissionBlocked()) return; confirmIds.value=ids; confirmOpen.value=true }
+async function submit() { if(submissionBlocked()) return; await action(async () => { const signature=[...confirmIds.value].sort().join(','); let id=requestIds.get(signature); if(!id) { id=createRequestId();requestIds.set(signature,id) } await api.submit(confirmIds.value,id); requestIds.delete(signature); confirmOpen.value=false; selected.value=selected.value.filter(id => !confirmIds.value.includes(id)); await refreshJobs(); notice.value='检测已加入后台队列，离开页面后仍会继续。' }) }
 async function save(c:Config) { await action(async () => { const r=await api.save(c,revision.value); config.value=r.config; revision.value=r.revision; settingsKey.value++; await refreshJobs(); notice.value='参数已保存。' }) }
 async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }) }
 async function openReport(id:string) { await action(async () => { report.value=await api.report(id); roundIndex.value=0; reportOpen.value=true }) }
@@ -313,7 +432,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </div>
           <div class="list-actions">
             <ZButton :disabled="busy" @click="action(loadAccounts)"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
-            <ZButton type="primary" :disabled="busy || !chosen.length" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
+            <ZButton type="primary" :disabled="busy || !chosen.length || !accountsComplete" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
           </div>
         </div>
         <div v-if="activeJobs" class="queue-bar">
@@ -325,8 +444,9 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </span>
         </div>
         <div class="selection-bar">
-          <ZCheckbox :model-value="allPage" :disabled="!pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
+          <ZCheckbox :model-value="allPage" :disabled="!pageCandidates.length || busy || !accountsComplete" label="选择当前页" @change="selectPage" />
           <span class="selection-count">已选 <b>{{ chosen.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
+          <span v-if="!accountsComplete" class="selection-count" role="status" aria-live="polite">账户加载中 <b>{{ accounts.length }}</b>/<b>{{ accountsTotal || '…' }}</b><template v-if="accountsLoading">…</template><ZButton v-else size="small" variant="text" @click="action(loadAccounts)">重试加载</ZButton></span>
           <ZButton v-if="selected.length" size="small" variant="text" @click="selected=[]">清空选择</ZButton>
           <ZButton v-if="resultFilter || queueOnly" size="small" variant="text" @click="resultFilter='';queueOnly=false">清除结果筛选</ZButton>
         </div>
@@ -354,7 +474,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             </div>
             <span v-else class="cell-empty">—</span>
           </template>
-          <template #actions="{row}"><div class="row-actions"><ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton><ZButton v-if="config?.normalGroupId" size="small" :disabled="busy || inNormal(row) || active(jobOf(row))" :title="inNormal(row) ? '已在正常分组' : `移入分组：${normalGroupName}`" @click="moveNormal(row)">移回正常</ZButton><ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" @click="openReport(jobOf(row)!.id)">报告</ZButton></div></template>
+          <template #actions="{row}"><div class="row-actions"><ZButton size="small" :disabled="!canDetect(row) || busy || !accountsComplete" @click="openSubmit([row.id])">检测</ZButton><ZButton v-if="config?.normalGroupId" size="small" :disabled="busy || inNormal(row) || active(jobOf(row))" :title="inNormal(row) ? '已在正常分组' : `移入分组：${normalGroupName}`" @click="moveNormal(row)">移回正常</ZButton><ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" @click="openReport(jobOf(row)!.id)">报告</ZButton></div></template>
         </ZTable>
         <div class="list-footer"><ZPagination v-model:current-page="page" v-model:page-size="pageSize" :total="filtered.length" :page-sizes="[10,20,50,100]" /></div>
       </section>

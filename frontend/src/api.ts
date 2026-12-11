@@ -42,12 +42,17 @@ export async function request<T>(method: string, path: string, body?: unknown): 
   throw new Error('数据正在更新，请稍后重试')
 }
 export interface Bootstrap { config: Config; configRevision: number; groups: Group[]; keys: { id: string; name: string }[]; jobs: Job[]; banks: Banks; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }
+export interface AccountsPage { accounts: Account[]; nextOffset: number | null; total: number }
+export const ACCOUNT_PAGE_SIZE = 100
 export const api = {
   bootstrap: () => request<Bootstrap>('GET', 'api/bootstrap'),
+  // One native host page per call; the caller stitches pages incrementally so
+  // the first rows paint immediately.
+  accountsPage: (offset: number, limit = ACCOUNT_PAGE_SIZE) => request<AccountsPage>('GET', `api/accounts?offset=${offset}&limit=${limit}`),
   accounts: async () => {
     const accounts: Account[] = []; let offset: number | null = 0
     while (offset !== null) {
-      const page: { accounts: Account[]; nextOffset: number | null } = await request('GET', `api/accounts?offset=${offset}`)
+      const page = await api.accountsPage(offset, ACCOUNT_PAGE_SIZE)
       accounts.push(...page.accounts)
       if (page.nextOffset !== null && page.nextOffset <= offset) throw new Error('账户分页未前进，请刷新')
       offset = page.nextOffset
